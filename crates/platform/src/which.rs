@@ -19,9 +19,11 @@ pub fn which_all(name: &str) -> Vec<PathBuf> {
 /// `~/bin` when there is one (#112). Grok Build's installer uses `~/.grok/bin`. Homebrew's rustup
 /// is keg-only: only `rustup` is linked into `/opt/homebrew/bin`, and its `cargo`/`rustc` proxies
 /// stay in the keg's own bin folder, where `rustup default` puts no `~/.cargo/bin` either (#2252).
+/// mise puts node, npm and cargo only in its shims folder, which only a shell that activated mise
+/// has on `PATH`.
 #[cfg(unix)]
 const USUAL_HOME_DIRS: &[&str] =
-    &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", ".grok/bin", "bin"];
+    &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", ".grok/bin", "bin", ".local/share/mise/shims"];
 #[cfg(unix)]
 const USUAL_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/opt/rustup/bin", "/usr/local/opt/rustup/bin"];
 // Claude Code's installer, npm (without a custom prefix), WinGet's portable packages (Claude
@@ -772,6 +774,23 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(which_in("grok", with_usual_dirs(None, Some(home), None)).as_slice(), std::slice::from_ref(&program));
+    }
+
+    /// npm and node installed with mise live only in its shims folder, which a Dock-launched app
+    /// does not have on PATH, so a build check said "npm isn't installed".
+    #[cfg(unix)]
+    #[test]
+    fn mise_shims_are_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        // Literal path: it must match where mise puts its shims, not a constant of ours.
+        let shims = home.join(".local/share/mise/shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        let program = shims.join("npm");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(which_in("npm", with_usual_dirs(None, Some(home), None)).as_slice(), std::slice::from_ref(&program));
     }
 
     /// #116: Hermes Agent's Windows installer puts `hermes.exe` in `%LOCALAPPDATA%\hermes\bin` and
