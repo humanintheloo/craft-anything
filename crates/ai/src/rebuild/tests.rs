@@ -1719,6 +1719,19 @@ fn the_brief_puts_the_request_before_the_default_stack() {
 }
 
 #[test]
+fn a_tauri_app_is_no_website() {
+    let d = tempfile::tempdir().unwrap();
+    let app = d.path();
+    std::fs::write(app.join("package.json"), r#"{"devDependencies": {"@tauri-apps/cli": "2", "vite": "7"}}"#).unwrap();
+    std::fs::create_dir_all(app.join("dist")).unwrap();
+    std::fs::write(app.join("dist/index.html"), "x").unwrap();
+    assert!(site_dir(app).is_some(), "without Tauri's settings it is a built Vite site");
+    std::fs::create_dir_all(app.join("src-tauri")).unwrap();
+    std::fs::write(app.join("src-tauri/tauri.conf.json"), "{}").unwrap();
+    assert!(site_dir(app).is_none(), "its bundled page is its window, not a site");
+}
+
+#[test]
 fn an_electron_app_starts_in_its_own_electron_and_is_no_website() {
     let d = tempfile::tempdir().unwrap();
     let app = d.path();
