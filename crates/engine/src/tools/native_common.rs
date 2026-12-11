@@ -64,6 +64,11 @@ pub fn image_for(t: &Target) -> Result<Image, ToolError> {
             Image::parse(t.bytes.clone()).map_err(disasm_err)
         }
         TargetKind::DosCom => Image::dos_com(t.bytes.clone()).map_err(disasm_err),
+        // An app or framework bundle (opening a Mac app opens its folder): the program it names,
+        // as the Apple tools read it.
+        TargetKind::Directory if let Some(exe) = super::apple_tools::bundle_executable(&t.path) => {
+            Image::parse(craft_anything_platform::fs::read_file_capped(&exe, 1 << 30)?.into()).map_err(disasm_err)
+        }
         TargetKind::RawBinary => {
             let raw = t.raw.as_ref().ok_or_else(|| ToolError::invalid("raw binary without an architecture"))?;
             let arch = Arch::from_name(&raw.architecture).ok_or_else(|| ToolError::invalid(format!("unknown architecture {}", raw.architecture)))?;
