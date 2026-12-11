@@ -1221,11 +1221,12 @@ fn minutes_words(minutes: u64) -> String {
 /// to it is being saved (`saving`) it can't be opened, so the last choice is the one saved.
 fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, saving: bool, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal_wrapped(|ui| {
-        let name = ui.label(RichText::new(tr(label)).color(t.text));
-        let r = ui.add_enabled_ui(!saving, |ui| widgets::dropdown(id).selected_text(selected).show_ui(ui, add).response).inner;
-        r.labelled_by(name.id).on_disabled_hover_text(tr("Saving the last change…"));
-    });
+    // The name above its drop-down, which is bounded by the card: an unbounded one made the side
+    // panel wider than it is and cut off its left edge.
+    let name = ui.label(RichText::new(tr(label)).color(t.text));
+    let width = ui.available_width();
+    let r = ui.add_enabled_ui(!saving, |ui| widgets::combo(ui, widgets::dropdown(id), width, selected, add).response).inner;
+    r.labelled_by(name.id).on_disabled_hover_text(tr("Saving the last change…"));
 }
 
 /// A plain note under a limit.
@@ -2908,6 +2909,39 @@ impl CraftApp {
 mod tests {
     use super::*;
     use craft_anything_ai::AgentEvent;
+
+    /// A build limit's name and drop-down stay inside the side panel's card: the command limit's
+    /// "From Settings (…)" choice made the card wider than the panel, and the panel's left edge
+    /// was cut off on the project page.
+    #[test]
+    fn a_limit_choice_stays_inside_its_card() {
+        use egui_kittest::Harness;
+        // The side panel (300) less its margins (2 × 24) and the card's (2 × 16).
+        const CARD: f32 = 220.0;
+        let mut h = Harness::new_ui_state(
+            |ui, first: &mut bool| {
+                crate::theme::install_fonts(ui.ctx());
+                if std::mem::replace(first, false) {
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                ui.set_max_width(CARD);
+                let width = ui
+                    .vertical(|ui| {
+                        limit_choice(ui, "Command time limit", "test-limit", "From Settings (2 hours)".into(), false, |_| {});
+                        limit_choice(ui, "Spending limit", "test-budget", "No limit".into(), false, |_| {});
+                    })
+                    .response
+                    .rect
+                    .width();
+                ui.data_mut(|d| d.insert_temp(egui::Id::unique("limit-width"), width));
+            },
+            true,
+        );
+        h.run_steps(3);
+        let width = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("limit-width"))).unwrap();
+        assert!(width <= CARD, "the limits take {width}px of a {CARD}px card");
+    }
 
     fn settle_conversation(app: &mut CraftApp) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
