@@ -864,6 +864,25 @@ mod tests {
         );
     }
 
+    /// Opening a Mac app opens its bundle folder; the native lists read the program the bundle
+    /// names instead of refusing it as "a folder is not native machine code".
+    #[test]
+    fn an_app_bundle_lists_its_main_programs_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Demo.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/Demo"), tk::macho64()).unwrap();
+        let e = crate::Engine::new(crate::testing::session());
+        e.call("core_target_open", json!({"path": app.to_string_lossy()}), crate::CallOptions::new(crate::Caller::Cli)).unwrap();
+        let r = call(&e, "native_functions_list", json!({}));
+        assert!(r["result"]["total"].as_u64().unwrap() > 0, "{r}");
+        // A folder that isn't a bundle still says why it can't be read.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        e.call("core_target_open", json!({"path": plain.to_string_lossy()}), crate::CallOptions::new(crate::Caller::Cli)).unwrap();
+        assert_eq!(call_err(&e, "native_functions_list", json!({})).code, craft_anything_evidence::ErrorCode::NotSupported);
+    }
+
     #[test]
     fn non_native_targets_get_a_clear_error() {
         let e = engine_with("notes.txt", b"just some text, not a program at all");
