@@ -2337,7 +2337,8 @@ fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspa
             icons::show(ui, "scan-search", theme::icon::LG, t.accent_ink);
             let title = match c.similarity {
                 Some(s) => trf("Check {n}: about {s}% like the original", &[("n", &c.round.to_string()), ("s", &format!("{s:.0}"))]),
-                None => trf("Check {n}", &[("n", &c.round.to_string())]),
+                // Which check, not the round: a round has several checks, and all were "Check 1".
+                None => format!("{}: {}", tr("Check"), c.check),
             };
             ui.label(RichText::new(title).font(theme::semibold(theme::BODY)));
         });

@@ -779,6 +779,28 @@ fn deep_mode_without_ghidra_asks_to_get_it_before_using_it() {
     h.get_by_label("Build without it");
 }
 
+/// The checks of one round each say which check they are: all three of a build's first round were
+/// titled "Check 1", the round's number, so they couldn't be told apart.
+#[test]
+fn each_check_card_names_its_check() {
+    use craft_anything_engine::workspace::CheckResult;
+    use craft_anything_ui_egui::state::FeedItem;
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut a);
+        a.state.feed.retain(|f| !matches!(f, FeedItem::Check(_)));
+        for check in ["build", "app-screenshot", "mechanics"] {
+            a.state.feed.push(FeedItem::Check(CheckResult::new(check, 1, true, "ok")));
+        }
+        a
+    });
+    h.run_steps(4);
+    for check in ["build", "app-screenshot", "mechanics"] {
+        // The card names the check it shows.
+        h.get_by_label(&format!("Check: {check}"));
+    }
+}
+
 /// A game's chosen folder is shown like every chosen folder: cut to fit its row, never widening the
 /// page, with the whole path on hover.
 #[test]
