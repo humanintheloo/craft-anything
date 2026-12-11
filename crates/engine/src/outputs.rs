@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 /// Where a built site lives in `app`: a build folder with index.html, else a plain static site.
-/// An Electron app's bundled page is its window, not a site.
+/// An Electron or Tauri app's bundled page is its window, not a site.
 pub fn site_dir(app: &Path) -> Option<PathBuf> {
-    if uses_electron(app) || crate::toolchains::found_in(app).and_then(|t| t.launch(app)).is_some() {
+    if uses_electron(app) || uses_tauri(app) || crate::toolchains::found_in(app).and_then(|t| t.launch(app)).is_some() {
         return None;
     }
     for d in ["dist", "build", "out"] {
@@ -989,6 +989,11 @@ eframe = "0.37"
 
 fn uses_electron(app: &Path) -> bool {
     npm_dependencies(app).iter().any(|d| d == "electron")
+}
+
+/// Tauri keeps its settings in `src-tauri`, in one of the three file formats it reads.
+fn uses_tauri(app: &Path) -> bool {
+    ["tauri.conf.json", "tauri.conf.json5", "Tauri.toml"].iter().any(|f| app.join("src-tauri").join(f).is_file())
 }
 
 /// The Electron that `npm install` put in `app`'s node_modules.
