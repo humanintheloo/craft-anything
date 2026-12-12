@@ -133,8 +133,10 @@ panic = "abort"
 # Remove this once the upstream wgpu release picks a Metal version the compiler accepts. See vendor/wgpu-hal/CRAFT_ANYTHING.md.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
-# storytold/winit (matching storytold/egui and craft-libs).
-winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+# storytold/winit (matching storytold/egui and craft-libs) at 3fd7ae64, plus storytold/winit#38
+# (Apple Korean 2-Set lost the syllable before a new jamo: 안녕 typed 녕), from humanintheloo/winit
+# branch craft-anything/korean-ime. Go back to storytold/winit once #38 is merged.
+winit = { git = "https://github.com/humanintheloo/winit.git", rev = "f2344bb95b34c8bbe4312aea0b6b84190bb2d3f4" }
 # egui 0.37 from storytold/egui (HarfRust text shaping and Indic script support).
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }

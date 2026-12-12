@@ -62,4 +62,6 @@ allow-git = [
     "https://github.com/storytold/craft-libs",
     "https://github.com/storytold/egui.git",
     "https://github.com/storytold/winit.git",
+    # storytold/winit plus the Korean input fix (storytold/winit#38); see the winit patch in Cargo.toml.
+    "https://github.com/humanintheloo/winit.git",
 ]
