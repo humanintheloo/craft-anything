@@ -6,7 +6,7 @@ use super::native_common::{from_report, hex, image, native, params_json, resolve
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
 use craft_anything_disasm::pseudo::lift;
-use craft_anything_evidence::{Confidence, Coverage, Limitation, Location, ToolError};
+use craft_anything_evidence::{Confidence, Coverage, ErrorCode, Limitation, Location, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,6 +126,17 @@ pub fn specs() -> Vec<ToolSpec> {
             t,
             schema_of::<PatternParams>,
             apple_objc_classes_list,
+        ),
+        spec(
+            "apple_objc_class_show",
+            "Objective-C class",
+            "One Objective-C class by exact name, with its categories: methods and their type encodings, instance variables (type encoding, offset, size), instance and class properties with their attribute strings, and adopted protocols.",
+            "See what an Objective-C class holds and does.",
+            Apple,
+            e,
+            t,
+            schema_of::<ClassParams>,
+            apple_objc_class_show,
         ),
         spec(
             "apple_objc_protocols_list",
@@ -351,6 +362,16 @@ pub struct ValueParams {
     /// Nodes per page (1..=5000, default 1000).
     #[serde(default = "v_limit")]
     pub limit: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClassParams {
+    /// Open target (document) to use; the active one when omitted.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// Exact class name, as apple_objc_classes_list gives it (without a category suffix).
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -614,6 +635,17 @@ fn apple_objc_classes_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     from_report(ctx, "apple_objc_classes_list", params_json(&p), r)
 }
 
+fn apple_objc_class_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ClassParams = parse_params(params)?;
+    select_document(ctx, &p.document)?;
+    let img = image(ctx)?;
+    let Some(r) = an::objc_class(&img.0, &p.name) else {
+        return Err(ToolError::new(ErrorCode::NotFound, format!("No Objective-C class named {}", p.name))
+            .with_remediation("apple_objc_classes_list lists the class names."));
+    };
+    from_report(ctx, "apple_objc_class_show", params_json(&p), r)
+}
+
 fn apple_objc_protocols_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: DocParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
@@ -743,6 +775,10 @@ mod tests {
         let e = engine_with("app", &tk::macho64());
         let r = call(&e, "apple_objc_classes_list", json!({"pattern": "widget"}));
         assert_eq!(r["result"]["classes"][0], tk::OBJC_CLASS);
+        let r = call(&e, "apple_objc_class_show", json!({"name": tk::OBJC_CLASS}));
+        assert_eq!(r["result"]["entries"][0]["methods"][0]["types"], "v24@0:8@16");
+        // Exact names only: a substring that the list would match is not a class.
+        assert!(call_err(&e, "apple_objc_class_show", json!({"name": "widget"})).message.contains("No Objective-C class"));
         let r = call(&e, "apple_objc_protocols_list", json!({}));
         assert_eq!(r["result"]["protocols"][0]["name"], tk::OBJC_PROTOCOL);
         let r = call(&e, "apple_swift_types_list", json!({}));
