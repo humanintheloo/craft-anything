@@ -988,7 +988,10 @@ pub fn objc_classes(img: &Image, pattern: &str) -> Report {
         .classes
         .iter()
         .filter(|c| glob_like(&c.name, pattern))
-        .map(|c| json!({"name": c.name, "category": c.category, "address": hex(c.addr), "superclass": c.superclass, "swift": c.swift, "methods": c.methods.len()}))
+        .map(|c| {
+            json!({"name": c.name, "category": c.category, "address": hex(c.addr), "superclass": c.superclass, "swift": c.swift, "methods": c.methods.len(),
+                "ivars": c.ivars.len(), "properties": c.properties.len(), "protocols": c.protocols})
+        })
         .collect();
     let summary =
         format!("{} Objective-C classes and categories{}.", labels.len(), if pattern.is_empty() { String::new() } else { format!(" matching \"{pattern}\"") });
@@ -1001,9 +1004,37 @@ pub fn objc_classes(img: &Image, pattern: &str) -> Report {
     r
 }
 
+/// One Objective-C class with its categories: methods with their type encodings, ivars,
+/// properties and adopted protocols. `None` when no class or category has that exact name.
+pub fn objc_class(img: &Image, name: &str) -> Option<Report> {
+    let meta = craft_anything_formats::macho::objc_metadata(&img.data, &img.bin);
+    let entries: Vec<_> = meta.classes.iter().filter(|c| c.name == name).collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let count = |f: fn(&craft_anything_formats::macho::ObjcClass) -> usize| entries.iter().map(|c| f(c)).sum::<usize>();
+    let categories = entries.iter().filter(|c| c.category.is_some()).count();
+    let summary = format!(
+        "{name}: {} methods, {} ivars, {} properties{}.",
+        count(|c| c.methods.len()),
+        count(|c| c.ivars.len()),
+        count(|c| c.properties.len()),
+        if categories == 0 { String::new() } else { format!(" (with {categories} categories)") }
+    );
+    let mut r = Report::new(json!({"entries": entries}), summary, Confidence::Observed);
+    r.locations.extend(entries.iter().map(|c| Location::address(c.addr).with_label(c.category.as_deref().unwrap_or(&c.name))));
+    r.limitations.extend(meta.warnings.iter().take(20).map(|w| Limitation::new("objc_parse", w.clone())));
+    r.limitations.push(Limitation::new("static_metadata_only", "ivars, properties and methods added at run time are not listed"));
+    Some(r)
+}
+
 pub fn objc_protocols(img: &Image) -> Report {
     let meta = craft_anything_formats::macho::objc_metadata(&img.data, &img.bin);
-    let mut protocols: Vec<Value> = meta.protocols.iter().map(|p| json!({"name": p.name, "address": hex(p.addr), "methods": p.methods})).collect();
+    let mut protocols: Vec<Value> = meta
+        .protocols
+        .iter()
+        .map(|p| json!({"name": p.name, "address": hex(p.addr), "methods": p.methods, "properties": p.properties, "protocols": p.protocols}))
+        .collect();
     // Swift protocol descriptors from symbols.
     let swift: BTreeSet<String> =
         img.bin.symbols.iter().filter_map(|s| craft_anything_formats::swift::classify(&s.name)).filter(|c| c.category == "protocols").map(|c| c.path).collect();

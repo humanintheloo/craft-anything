@@ -329,6 +329,36 @@ pub struct ObjcClass {
     pub category: Option<String>,
     pub methods: Vec<ObjcMethod>,
     pub swift: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ivars: Vec<ObjcIvar>,
+    /// Instance (`-`) and class (`+`) properties.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<ObjcProperty>,
+    /// Names of the protocols it adopts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub protocols: Vec<String>,
+}
+
+/// An instance variable as the class declares it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjcIvar {
+    pub name: String,
+    /// Type encoding (`@"NSString"`); Swift classes leave it empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub types: Option<String>,
+    /// Byte offset in an instance, when the file holds it (it may be filled in at load time).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    pub size: u32,
+}
+
+/// A declared property and its attribute string (`T@"NSString",C,N,V_title`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjcProperty {
+    pub name: String,
+    /// `-` instance property, `+` class property.
+    pub kind: &'static str,
+    pub attributes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -337,6 +367,11 @@ pub struct ObjcProtocol {
     #[serde(with = "hex_addr")]
     pub addr: u64,
     pub methods: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<ObjcProperty>,
+    /// Names of the protocols it adopts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub protocols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -427,6 +462,52 @@ fn method_list(data: &[u8], b: &Binary, list: u64, kind: &'static str, out: &mut
     }
 }
 
+/// The entries of an `ivar_list_t` or `property_list_t` at `list`: entry addresses, at most
+/// [`MAX_METHODS`], each at least `min` bytes.
+fn list_entries(data: &[u8], b: &Binary, list: u64, min: u64) -> Vec<u64> {
+    let Some(head) = b.read(data, list, 8) else { return Vec::new() };
+    let r = Reader::new(head);
+    let (Some(ent_flags), Some(count)) = (r.u32_le(0), r.u32_le(4)) else { return Vec::new() };
+    let entsize = u64::from(ent_flags & 0xfffc);
+    if entsize < min {
+        return Vec::new();
+    }
+    (0..u64::from(count).min(MAX_METHODS as u64))
+        .map_while(|i| i.checked_mul(entsize).and_then(|o| list.checked_add(8)?.checked_add(o)))
+        .take_while(|e| b.read(data, *e, entsize as usize).is_some_and(|bytes| bytes.len() as u64 == entsize))
+        .collect()
+}
+
+fn ivar_list(data: &[u8], b: &Binary, list: u64) -> Vec<ObjcIvar> {
+    list_entries(data, b, list, 32)
+        .into_iter()
+        .filter_map(|e| {
+            let name = ptr_at(data, b, e + 8).and_then(|a| cstr_at(data, b, a))?;
+            let types = ptr_at(data, b, e + 16).and_then(|a| cstr_at(data, b, a)).filter(|t| !t.is_empty());
+            let offset = ptr_at(data, b, e).and_then(|a| b.read(data, a, 4)).and_then(|w| Reader::new(w).u32_le(0));
+            let size = b.read(data, e + 28, 4).and_then(|w| Reader::new(w).u32_le(0)).unwrap_or(0);
+            Some(ObjcIvar { name, types, offset, size })
+        })
+        .collect()
+}
+
+fn property_list(data: &[u8], b: &Binary, list: u64, kind: &'static str, out: &mut Vec<ObjcProperty>) {
+    for e in list_entries(data, b, list, 16) {
+        let Some(name) = ptr_at(data, b, e).and_then(|a| cstr_at(data, b, a)) else { continue };
+        let attributes = ptr_at(data, b, e + 8).and_then(|a| cstr_at(data, b, a)).unwrap_or_default();
+        out.push(ObjcProperty { name, kind, attributes });
+    }
+}
+
+/// The names in a `protocol_list_t` (a 64-bit count, then protocol pointers).
+fn protocol_names(data: &[u8], b: &Binary, list: u64) -> Vec<String> {
+    let Some(count) = b.read(data, list, 8).and_then(|w| Reader::new(w).u64_le(0)) else { return Vec::new() };
+    (0..count.min(MAX_METHODS as u64))
+        .map_while(|i| list.checked_add(8 + i * 8))
+        .filter_map(|slot| ptr_at(data, b, slot).and_then(|p| ptr_at(data, b, p.checked_add(8)?)).and_then(|a| cstr_at(data, b, a)))
+        .collect()
+}
+
 fn class_ro(data: &[u8], b: &Binary, class: u64) -> Option<u64> {
     let raw = b.read_ptr(data, class + 32)?;
     decode_ptr(b, raw & !7).or_else(|| decode_ptr(b, raw & 0x0000_7fff_ffff_fff8))
@@ -458,21 +539,35 @@ pub fn objc_metadata(data: &[u8], b: &Binary) -> ObjcMetadata {
             continue;
         };
         seen_classes.insert(class);
-        let mut methods = Vec::new();
-        if let Some(ro) = class_ro(data, b, class)
-            && let Some(list) = ptr_at(data, b, ro + 0x20)
-        {
-            method_list(data, b, list, "-", &mut methods);
+        let (mut methods, mut ivars, mut properties, mut protocols) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // class_ro_t: baseMethods 0x20, baseProtocols 0x28, ivars 0x30, baseProperties 0x40.
+        if let Some(ro) = class_ro(data, b, class) {
+            if let Some(list) = ptr_at(data, b, ro + 0x20) {
+                method_list(data, b, list, "-", &mut methods);
+            }
+            if let Some(list) = ptr_at(data, b, ro + 0x28) {
+                protocols = protocol_names(data, b, list);
+            }
+            if let Some(list) = ptr_at(data, b, ro + 0x30) {
+                ivars = ivar_list(data, b, list);
+            }
+            if let Some(list) = ptr_at(data, b, ro + 0x40) {
+                property_list(data, b, list, "-", &mut properties);
+            }
         }
         if let Some(meta) = ptr_at(data, b, class)
             && let Some(ro) = class_ro(data, b, meta)
-            && let Some(list) = ptr_at(data, b, ro + 0x20)
         {
-            method_list(data, b, list, "+", &mut methods);
+            if let Some(list) = ptr_at(data, b, ro + 0x20) {
+                method_list(data, b, list, "+", &mut methods);
+            }
+            if let Some(list) = ptr_at(data, b, ro + 0x40) {
+                property_list(data, b, list, "+", &mut properties);
+            }
         }
         let superclass = ptr_at(data, b, class + 8).and_then(|s| class_name(data, b, s));
         let swift = b.read_ptr(data, class + 32).is_some_and(|raw| raw & 3 != 0) || name.starts_with("_Tt");
-        m.classes.push(ObjcClass { name, addr: class, superclass, category: None, methods, swift });
+        m.classes.push(ObjcClass { name, addr: class, superclass, category: None, methods, swift, ivars, properties, protocols });
     }
     let mut seen_categories = BTreeSet::new();
     for cat in section_words(data, b, &["__objc_catlist", "__objc_nlcatlist"]) {
@@ -492,7 +587,22 @@ pub fn objc_metadata(data: &[u8], b: &Binary) -> ObjcMetadata {
         if let Some(list) = ptr_at(data, b, cat + 24) {
             method_list(data, b, list, "+", &mut methods);
         }
-        m.classes.push(ObjcClass { name: cls, addr: cat, superclass: None, category: Some(cat_name), methods, swift: false });
+        let protocols = ptr_at(data, b, cat + 32).map(|list| protocol_names(data, b, list)).unwrap_or_default();
+        let mut properties = Vec::new();
+        if let Some(list) = ptr_at(data, b, cat + 40) {
+            property_list(data, b, list, "-", &mut properties);
+        }
+        m.classes.push(ObjcClass {
+            name: cls,
+            addr: cat,
+            superclass: None,
+            category: Some(cat_name),
+            methods,
+            swift: false,
+            ivars: Vec::new(),
+            properties,
+            protocols,
+        });
     }
     for p in section_words(data, b, &["__objc_protolist"]) {
         if m.protocols.len() >= MAX_OBJC {
@@ -505,7 +615,13 @@ pub fn objc_metadata(data: &[u8], b: &Binary) -> ObjcMetadata {
                 method_list(data, b, list, kind, &mut methods);
             }
         }
-        m.protocols.push(ObjcProtocol { name, addr: p, methods: methods.into_iter().map(|x| x.selector).collect() });
+        // protocol_t: protocols 16, instanceProperties 56.
+        let protocols = ptr_at(data, b, p + 16).map(|list| protocol_names(data, b, list)).unwrap_or_default();
+        let mut properties = Vec::new();
+        if let Some(list) = ptr_at(data, b, p + 56) {
+            property_list(data, b, list, "-", &mut properties);
+        }
+        m.protocols.push(ObjcProtocol { name, addr: p, methods: methods.into_iter().map(|x| x.selector).collect(), properties, protocols });
     }
     for sel in section_words(data, b, &["__objc_selrefs"]) {
         if m.selectors.len() >= MAX_OBJC {
@@ -644,6 +760,77 @@ mod tests {
         assert_eq!(c.methods[0].selector, tk::OBJC_SELECTOR);
         assert_eq!(c.methods[0].imp, Some(tk::MACHO_BASE + tk::MACHO_TEXT_OFF + tk::x64::HIDDEN));
         assert_eq!(meta.protocols[0].name, tk::OBJC_PROTOCOL);
+    }
+
+    /// The test fixture's class and protocol, given the ivar, properties and protocols a class
+    /// declares, in an extra region mapped through the sectionless `__PAGEZERO` command.
+    fn objc_with_fields() -> Vec<u8> {
+        const AT: u64 = 0x2_0000_0000;
+        let mut m = tk::macho64();
+        let fileoff = m.len() as u64;
+        let mut x = vec![0u8; 0x200];
+        let put = |x: &mut Vec<u8>, off: usize, bytes: &[u8]| x[off..off + bytes.len()].copy_from_slice(bytes);
+        let ptr = |x: &mut Vec<u8>, off: usize, va: u64| x[off..off + 8].copy_from_slice(&va.to_le_bytes());
+        let word = |x: &mut Vec<u8>, off: usize, v: u32| x[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut x, 0x00, b"_title\0");
+        put(&mut x, 0x10, b"@\"NSString\"\0");
+        put(&mut x, 0x20, b"title\0");
+        put(&mut x, 0x30, b"T@\"NSString\",C,N,V_title\0");
+        put(&mut x, 0x50, b"CABase\0");
+        word(&mut x, 0x58, 8); // the ivar's offset in an instance
+        // ivar_list_t: entsize 32, one ivar_t {offset*, name, type, alignment, size}
+        word(&mut x, 0x60, 32);
+        word(&mut x, 0x64, 1);
+        ptr(&mut x, 0x68, AT + 0x58);
+        ptr(&mut x, 0x70, AT);
+        ptr(&mut x, 0x78, AT + 0x10);
+        word(&mut x, 0x80, 3);
+        word(&mut x, 0x84, 8);
+        // property_list_t: entsize 16, one property_t {name, attributes}
+        word(&mut x, 0x90, 16);
+        word(&mut x, 0x94, 1);
+        ptr(&mut x, 0x98, AT + 0x20);
+        ptr(&mut x, 0xa0, AT + 0x30);
+        // protocol_list_t naming the fixture's protocol, and one naming CABase
+        ptr(&mut x, 0xb0, 1);
+        ptr(&mut x, 0xb8, tk::MACHO_BASE + 0x10a8);
+        ptr(&mut x, 0xc0, 1);
+        ptr(&mut x, 0xc8, AT + 0xd0);
+        // protocol_t CABase
+        ptr(&mut x, 0xd0 + 8, AT + 0x50);
+        word(&mut x, 0xd0 + 64, 72);
+        m[32 + 24..32 + 32].copy_from_slice(&AT.to_le_bytes());
+        m[32 + 32..32 + 40].copy_from_slice(&(x.len() as u64).to_le_bytes());
+        m[32 + 40..32 + 48].copy_from_slice(&fileoff.to_le_bytes());
+        m[32 + 48..32 + 56].copy_from_slice(&(x.len() as u64).to_le_bytes());
+        m.extend_from_slice(&x);
+        // class_ro_t: baseProtocols, ivars, baseProperties
+        for (field, va) in [(0x1068, AT + 0xb0), (0x1070, AT + 0x60), (0x1080, AT + 0x90)] {
+            m[field..field + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        // protocol_t CADelegate: adopted protocols, instance properties
+        for (field, va) in [(0x10a8 + 16, AT + 0xc0), (0x10a8 + 56, AT + 0x90)] {
+            m[field..field + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        m
+    }
+
+    #[test]
+    fn objc_classes_and_protocols_list_their_ivars_properties_and_protocols() {
+        let m = objc_with_fields();
+        let b = crate::parse_binary(&m).unwrap();
+        let meta = objc_metadata(&m, &b);
+        let c = &meta.classes[0];
+        assert_eq!(c.ivars, [ObjcIvar { name: "_title".into(), types: Some("@\"NSString\"".into()), offset: Some(8), size: 8 }]);
+        assert_eq!(c.properties, [ObjcProperty { name: "title".into(), kind: "-", attributes: "T@\"NSString\",C,N,V_title".into() }]);
+        assert_eq!(c.protocols, [tk::OBJC_PROTOCOL]);
+        let p = meta.protocols.iter().find(|p| p.name == tk::OBJC_PROTOCOL).unwrap();
+        assert_eq!(p.protocols, ["CABase"]);
+        assert_eq!(p.properties.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["title"]);
+        // The plain fixture declares none of them.
+        let plain = tk::macho64();
+        let plain_meta = objc_metadata(&plain, &crate::parse_binary(&plain).unwrap());
+        assert!(plain_meta.classes[0].ivars.is_empty() && plain_meta.classes[0].properties.is_empty() && plain_meta.classes[0].protocols.is_empty());
     }
 
     #[test]
